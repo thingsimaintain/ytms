@@ -26,10 +26,13 @@ setup(
     install_requires=[
         "ytmusicapi",
         "yt-dlp",
+        "yt-dlp-ejs>=0.9.0",
         "mutagen",
         "rich",
         "Pillow",
         "Flask",
+        "requests",
+        "curl-cffi",
     ],
     entry_points={
         "console_scripts": [

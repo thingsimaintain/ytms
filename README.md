@@ -46,8 +46,47 @@ md.download_item(
 - Search for songs and albums on YouTube Music.
 - Download high-quality audio.
 - Automatically tag files with metadata (Artist, Album, Track Number).
-- Rich TUI interface.
+- Rich TUI interface with arrow-key multi-select search, per-track progress, parallel downloads, and copyable logs.
 - It can also be referenced programatically
+- SoundCloud support: search tracks, download single tracks, and download public
+  sets/albums with metadata via the CLI or web UI (public, non-DRM tracks only;
+  private/Go+ tracks are skipped).
+- Bandcamp support: paste album or track links to download with metadata.
+
+## SoundCloud
+
+In the CLI, prefix a search query with `sc:` to search SoundCloud, or paste a
+SoundCloud track/set URL into `Paste Link`. The web UI exposes a source selector
+next to search and accepts SoundCloud URLs in the link panel.
+
+```python
+# Search SoundCloud
+tracks = md.search_soundcloud("lofi hip hop", limit=10)
+
+# Resolve and download a track or set/album
+item = md.resolve_url("https://soundcloud.com/<artist>/<track>")
+md.download_item(item, download_path="/path/to/downloads")
+```
+
+SoundCloud metadata (artist/uploader, album/set name, track number, genre, date)
+is read by yt-dlp and finalized with the same tagging pass used for YouTube
+Music downloads.
+
+## Bandcamp
+
+Paste a Bandcamp album or track URL into `Paste Link` in the CLI, or into the
+link panel in the web UI. Downloading Bandcamp links uses `curl-cffi` for
+browser impersonation so Bandcamp's anti-bot challenge can be resolved.
+
+```python
+item = md.resolve_url("https://janeremover.bandcamp.com/album/status-update-music")
+md.download_item(item, download_path="/path/to/downloads")
+```
+
+## Parallel Downloads
+
+Set `YTMS_PARALLEL` to control how many albums/items are downloaded at once
+(default: 3). In the CLI you can also pass `--parallel N`.
 
 ## Web UI (Flask) 
 

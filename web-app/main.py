@@ -1,5 +1,6 @@
 from flask import Flask, render_template, request, redirect, url_for, jsonify, send_file, abort, session
 from threading import Thread, Lock
+from concurrent.futures import ThreadPoolExecutor
 import time
 import uuid
 import os
@@ -54,10 +55,43 @@ JOB_RETENTION = timedelta(hours=2)
 
 status = {
     "running": False,
-    "current": None,
     "message": "Idle",
-    "active_job_id": None,  # Track currently active job for log filtering
+    "active_jobs": set(),
+    "active": {},  # key -> active download info
 }
+status_lock = Lock()
+
+
+def _mark_job_running(job_id):
+    with status_lock:
+        status["active_jobs"].add(job_id)
+        status["running"] = True
+
+
+def _start_active(key, title, artist, item_type):
+    with status_lock:
+        status["active"][key] = {
+            "title": title,
+            "artist": artist,
+            "type": item_type,
+            "track": None,
+            "index": None,
+            "total": None,
+        }
+
+
+def _update_active_track(key, info):
+    with status_lock:
+        item = status["active"].get(key)
+        if item:
+            item["track"] = info.get("title")
+            item["index"] = info.get("index")
+            item["total"] = info.get("total")
+
+
+def _finish_active(key):
+    with status_lock:
+        status["active"].pop(key, None)
 
 # Allow overriding download path via UI (not used for job dirs in production)
 download_path = None
@@ -83,16 +117,6 @@ class ListHandler(logging.Handler):
                 # Trim oldest lines if exceeded
                 if len(log_lines) > MAX_LOG_LINES:
                     del log_lines[0: len(log_lines) - MAX_LOG_LINES]
-            
-            # Also store in active job's log buffer if available
-            active_job = status.get("active_job_id")
-            if active_job:
-                with job_lock:
-                    job = job_store.get(active_job)
-                    if job and "logs" in job:
-                        job["logs"].append(msg)
-                        if len(job["logs"]) > MAX_JOB_LOG_LINES:
-                            job["logs"].pop(0)
         except Exception:
             pass
 
@@ -195,8 +219,8 @@ def package_job_files(job_id: str, job_dir: str):
 
 
 def download_worker(items, job_id=None, target_path=None):
-    """Background worker: downloads queued items sequentially into a job dir."""
-    global status, job_store
+    """Background worker: downloads queued items (in parallel) into a job dir."""
+    global status
 
     logger.info("Worker invoked for job %s", job_id)
     with job_lock:
@@ -208,44 +232,69 @@ def download_worker(items, job_id=None, target_path=None):
         if "logs" not in job:
             job["logs"] = []
 
-    status["running"] = True
-    status["message"] = "Starting downloads..."
-    status["active_job_id"] = job_id
-
-    def status_cb(msg):
-        status["message"] = msg
-        logger.info("Status update for job %s: %s", job_id, msg)
+    _mark_job_running(job_id)
+    with status_lock:
+        status["message"] = "Downloading..."
 
     logger.info("Starting job %s with %d items into %s", job_id, len(items), target_path)
 
-    for idx, item in enumerate(items):
+    try:
+        os.makedirs(target_path, exist_ok=True)
+    except Exception as e:
+        logger.exception("Could not create target path %s for job %s: %s", target_path, job_id, e)
+        with job_lock:
+            job = job_store.get(job_id)
+            if job is not None:
+                job["status"] = "error"
+        with status_lock:
+            status["message"] = f"Path error: {e}"
+            status["active_jobs"].discard(job_id)
+            status["running"] = bool(status["active_jobs"])
+        return
+
+    def download_one(idx, item):
+        key = f"{job_id}:{idx}"
+        title = item.get("title", item.get("artist", "Unknown"))
+        artist = item.get("artist")
+        if not artist and item.get("artists"):
+            artist = item["artists"][0].get("name")
+        artist = artist or "Unknown Artist"
+        item_type = item.get("resultType", "song")
+        _start_active(key, title, artist, item_type)
+
+        def progress_cb(info):
+            _update_active_track(key, info)
+
+        def status_cb(msg):
+            with status_lock:
+                status["message"] = msg
+
         try:
-            status["current"] = item.get("title", item.get("artist"))
-            status["message"] = f"Downloading ({idx+1}/{len(items)})"
-            logger.info("Job %s: downloading item %s", job_id, status["current"])
-
-            # Ensure target directory exists
-            try:
-                os.makedirs(target_path, exist_ok=True)
-            except Exception as e:
-                logger.exception("Could not create target path %s for job %s: %s", target_path, job_id, e)
-                status["message"] = f"Path error: {e}"
-                with job_lock:
-                    job_store.get(job_id, {})["status"] = "error"
-                return
-
-            md.download_item(item, download_path=target_path, logger=logger, status_callback=status_cb)
-
-            # small delay to let UI catch up
-            time.sleep(0.5)
+            logger.info("Job %s: downloading item %s", job_id, title)
+            md.download_item(
+                item,
+                download_path=target_path,
+                logger=logger,
+                status_callback=status_cb,
+                progress_callback=progress_cb,
+            )
         except Exception as e:
             logger.exception("Download error in job %s: %s", job_id, e)
-            status["message"] = f"Error: {e}"
-            with job_lock:
-                job_store.get(job_id, {})["status"] = "error"
-            time.sleep(2)
+            with status_lock:
+                status["message"] = f"Error: {e}"
+        finally:
+            _finish_active(key)
 
-    # package files and mark job ready
+    try:
+        parallel = max(1, int(os.environ.get("YTMS_PARALLEL", "3")))
+    except ValueError:
+        parallel = 3
+    max_workers = max(1, min(parallel, len(items) or 1))
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(download_one, i, item) for i, item in enumerate(items)]
+        for future in futures:
+            future.result()
+
     file_path = package_job_files(job_id, target_path)
     with job_lock:
         job = job_store.get(job_id)
@@ -256,10 +305,11 @@ def download_worker(items, job_id=None, target_path=None):
 
     logger.info("Job %s completed; packaged file: %s", job_id, file_path)
 
-    status["running"] = False
-    status["current"] = None
-    status["message"] = "Done"
-    status["active_job_id"] = None
+    with status_lock:
+        status["active_jobs"].discard(job_id)
+        status["running"] = bool(status["active_jobs"])
+        if not status["running"]:
+            status["message"] = "Done"
 
 
 # Security headers
@@ -289,16 +339,23 @@ def search():
         limiter.limit("30/minute")(lambda: None)()
 
     q = request.form.get("query", "").strip()
+    source = request.form.get("source", "youtube")
     if not safe_query(q):
-        return render_template("index.html", results=None, error="Invalid query", queue=list(queue), download_path=download_path, query=q)
+        return render_template("index.html", results=None, error="Invalid query", queue=list(queue), download_path=download_path, query=q, source=source)
 
     try:
-        results = md.search(q)
+        if source == "soundcloud":
+            results = md.search_soundcloud(q)
+        else:
+            results = md.search(q)
     except Exception as e:
         logger.exception("Search failed")
-        return render_template("index.html", results=[], error=str(e), queue=list(queue), download_path=download_path, query=q)
+        return render_template("index.html", results=[], error=str(e), queue=list(queue), download_path=download_path, query=q, source=source)
 
-    filtered = [r for r in results if r.get("resultType") in ["song", "album"]]
+    if source == "soundcloud":
+        filtered = [r for r in results if r.get("resultType") == "song"]
+    else:
+        filtered = [r for r in results if r.get("resultType") in ["song", "album"]]
 
     # Cache the result objects with ids
     wrapped = []
@@ -317,7 +374,7 @@ def search():
     download_mode = request.form.get('download_mode', session.get('download_mode', 'device'))
     session['download_mode'] = download_mode
     
-    return render_template("index.html", results=wrapped, queue=list(queue), download_path=download_path, query=q, download_mode=download_mode)
+    return render_template("index.html", results=wrapped, queue=list(queue), download_path=download_path, query=q, download_mode=download_mode, source=source)
 
 
 @app.route("/queue/add", methods=["POST"])
@@ -357,9 +414,9 @@ def remove_from_queue():
         return ("Bad Request", 400)
 
     with queue_lock:
-        # Remove item by matching videoId
+        # Remove item by matching videoId or (for SoundCloud) URL
         for i, it in enumerate(queue):
-            if it.get("videoId") == video_id:
+            if video_id in (it.get("videoId"), it.get("url"), it.get("webpage_url")):
                 queue.pop(i)
                 logger.info("Removed item %s from queue", video_id)
                 break
@@ -437,18 +494,10 @@ def start_downloads():
 
     logger.info("Created job %s (items=%d) mode=%s target=%s", job_id, len(items), download_mode, target_path)
 
-    # Start background thread
+    _mark_job_running(job_id)
     t = Thread(target=download_worker, args=(items, job_id, target_path), daemon=True)
     t.start()
 
-    # Mark status immediately so UI reflects running state
-    status["running"] = True
-    status["message"] = f"Job {job_id} started"
-    status["current"] = items[0].get("title", items[0].get("artist")) if items else None
-    with job_lock:
-        job_store[job_id]["status"] = "running"
-
-    # Return job id so client can poll/download
     return redirect(url_for("index"))
 
 
@@ -458,12 +507,18 @@ def get_status():
     with job_lock:
         completed_jobs = [{"job_id": jid, "status": j.get("status"), "ready": bool(j.get("file_path")), "created_at": j.get("created_at").isoformat()} for jid, j in job_store.items()]
 
+    with status_lock:
+        active_downloads = [dict(v) for v in status["active"].values()]
+        running = status["running"]
+        message = status["message"]
+
     result = {
-        "running": status["running"],
-        "current": status["current"],
-        "message": status["message"],
+        "running": running,
+        "current": active_downloads[0]["title"] if active_downloads else None,
+        "message": message,
         "queue_length": len(queue),
         "completed_jobs": completed_jobs,
+        "active_downloads": active_downloads,
         "logs_count": len(log_lines),
     }
     logger.debug("Status poll: running=%s, jobs=%d", result["running"], len(completed_jobs))
@@ -472,23 +527,9 @@ def get_status():
 
 @app.route("/logs")
 def get_logs():
-    # Return logs for active job or most recent job only
-    active_job = status.get("active_job_id")
-    
-    with job_lock:
-        if active_job and active_job in job_store:
-            # Return active job logs
-            job = job_store[active_job]
-            lines = job.get("logs", [])
-        else:
-            # Return most recent job logs
-            if job_store:
-                most_recent = max(job_store.items(), key=lambda x: x[1].get("created_at", datetime.min.replace(tzinfo=timezone.utc)))
-                lines = most_recent[1].get("logs", [])
-            else:
-                lines = []
-    
-    return jsonify(lines[-200:])
+    with log_lock:
+        lines = list(log_lines[-200:])
+    return jsonify(lines)
 
 
 @app.route("/quick", methods=["POST"])
@@ -519,17 +560,52 @@ def quick_download():
     with job_lock:
         job_store[job_id] = {"created_at": datetime.now(timezone.utc), "dir": job_dir, "status": "queued", "file_path": None, "logs": []}
 
+    _mark_job_running(job_id)
     t = Thread(target=download_worker, args=([selected], job_id, job_dir), daemon=True)
     t.start()
 
-    # Mark status immediately so UI reflects running state
-    status["running"] = True
-    status["message"] = f"Job {job_id} started"
-    status["current"] = selected.get("title", selected.get("artist"))
-    with job_lock:
-        job_store[job_id]["status"] = "running"
-
     return redirect(url_for("index"))
+
+
+@app.route("/import_link", methods=["POST"])
+def import_link():
+    if limiter:
+        limiter.limit("5/minute")(lambda: None)()
+
+    url = request.form.get("link_url", "").strip()
+    download_mode = request.form.get("download_mode", session.get('download_mode', 'device'))
+    session['download_mode'] = download_mode
+
+    if not url:
+        return render_template("index.html", results=None, error="No URL provided", queue=list(queue), download_path=download_path, download_mode=download_mode)
+
+    try:
+        item = md.resolve_url(url)
+    except Exception as e:
+        logger.exception("Link resolution failed")
+        return render_template("index.html", results=None, error=f"Failed to resolve link: {e}", queue=list(queue), download_path=download_path, download_mode=download_mode)
+
+    if not item:
+        return render_template("index.html", results=None, error="Unrecognized link. Use a YouTube Music album, SoundCloud, or Bandcamp URL.", queue=list(queue), download_path=download_path, download_mode=download_mode)
+
+    job_id = str(uuid.uuid4())
+    if download_mode == 'server' and download_path:
+        target_path = os.path.join(download_path, f"ytmdl_{job_id}")
+    else:
+        target_path = tempfile.mkdtemp(prefix=f"ytmdl_{job_id}_")
+
+    with job_lock:
+        job_store[job_id] = {"created_at": datetime.now(timezone.utc), "dir": target_path, "status": "queued", "file_path": None, "logs": [], "mode": download_mode}
+
+    _mark_job_running(job_id)
+    t = Thread(target=download_worker, args=([item], job_id, target_path), daemon=True)
+    t.start()
+
+    return render_template(
+        "index.html", results=None, queue=list(queue), download_path=download_path,
+        import_success=f"Downloading '{item.get('title')}' ({item.get('resultType')}). Check status above.",
+        download_mode=download_mode,
+    )
 
 
 @app.route('/download/<job_id>')
@@ -579,6 +655,12 @@ cleanup_thread.start()
 
 
 if __name__ == "__main__":
+    if os.environ.get("YTMS_SKIP_UPDATE_CHECK") != "1":
+        try:
+            from ytms.selfupdate import update_ytdlp
+            update_ytdlp(log=logger.info)
+        except Exception:
+            logger.warning("yt-dlp update check failed", exc_info=True)
     debug_flag = os.environ.get("FLASK_DEBUG", "false").lower() in ("1","true","yes")
     app.run(host="0.0.0.0", debug=debug_flag)
 
