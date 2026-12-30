@@ -156,6 +156,10 @@
         <div class="col-md-8">
           <form method="post" action="/search" class="d-flex">
             <input type="hidden" name="download_mode" id="search-mode" value="device">
+            <select class="form-control me-2" name="source" aria-label="Source" style="max-width: 170px;">
+              <option value="youtube" {% if source != 'soundcloud' %}selected{% endif %}>YouTube Music</option>
+              <option value="soundcloud" {% if source == 'soundcloud' %}selected{% endif %}>SoundCloud</option>
+            </select>
             <input class="form-control me-2" type="search" name="query" placeholder="Search (Artist, Album, Song)" aria-label="Search" value="{{ query or '' }}">
             <button class="btn btn-primary" type="submit">Search</button>
           </form>
@@ -178,9 +182,32 @@
         </div>
       </div>
 
+      {% if import_success %}
+      <div class="alert alert-success border-3 rounded-0" style="background: #81b29a; border: 3px solid #000; color: white;">{{ import_success }}</div>
+      {% endif %}
+
       {% if error %}
       <div class="alert alert-danger border-3 rounded-0" style="background: #ff8787; border: 3px solid #000;">{{ error }}</div>
       {% endif %}
+
+      <!-- Link Download Section -->
+      <div class="mb-4">
+        <button class="btn btn-dark w-100 btn-sm" type="button" data-bs-toggle="collapse" data-bs-target="#linkImportPanel">
+          Paste Album / Track Link (YouTube Music / SoundCloud / Bandcamp)
+        </button>
+        <div class="collapse mt-2" id="linkImportPanel">
+          <div class="card p-3" style="background: #fffde7;">
+            <form method="post" action="/import_link">
+              <div class="mb-2">
+                <label class="form-label small fw-bold">Album / Track URL:</label>
+                <input class="form-control" type="text" name="link_url" placeholder="YouTube Music album, SoundCloud, or Bandcamp URL">
+              </div>
+              <input type="hidden" name="download_mode" class="mode-field" value="device">
+              <button class="btn btn-success w-100" type="submit">Download Link</button>
+            </form>
+          </div>
+        </div>
+      </div>
 
       <div class="row">
         <div class="col-md-7">
@@ -216,9 +243,9 @@
           <span class="section-title">Status</span>
           <div id="status-panel" class="mb-4">
             <div><strong>RUNNING:</strong> <span id="running">false</span></div>
-            <div><strong>CURRENT:</strong> <span id="current">-</span></div>
-            <div><strong>MESSAGE:</strong> <span id="message">Idle</span></div>
             <div><strong>QUEUE LENGTH:</strong> <span id="qlen">0</span></div>
+            <div class="mt-2"><strong>ACTIVE DOWNLOADS:</strong></div>
+            <div id="active-list" class="mt-1">Idle</div>
           </div>
 
           <span class="section-title">Download Queue</span>
@@ -230,7 +257,7 @@
                     <strong>{{ item.get('title', item.get('artist')) }}</strong>
                   </div>
                   <form method="post" action="/queue/remove" style="display:inline;">
-                    <input type="hidden" name="result_id" value="{{ item.get('videoId', '') }}">
+                    <input type="hidden" name="result_id" value="{{ item.get('videoId') or item.get('url') or item.get('webpage_url') or '' }}">
                     <input type="hidden" name="query" value="{{ query or '' }}">
                     <input type="hidden" name="download_mode" class="mode-field" value="device">
                     <button class="btn btn-danger btn-sm py-0" style="font-size: 0.7rem; background: #e63946;">Remove</button>
@@ -256,10 +283,13 @@
             <button class="btn btn-dark w-100 btn-sm" type="button" data-bs-toggle="collapse" data-bs-target="#logPanel">Show Logs</button>
             <div class="collapse mt-2" id="logPanel">
               <div class="card p-2 log-card">
-                <pre id="log-area" style="white-space:pre-wrap; max-height:200px; overflow:auto; padding:8px;"></pre>
+                <pre id="log-area" style="white-space:pre-wrap; max-height:200px; overflow:auto; padding:8px; user-select:text;"></pre>
                 <div class="d-flex justify-content-between align-items-center">
                     <label class="small"><input id="pause-logs" type="checkbox"> Pause</label>
-                    <button id="clear-logs" class="btn btn-sm btn-outline-light text-dark p-0 px-1" style="font-size: 0.6rem;">Clear</button>
+                    <div>
+                        <button id="copy-logs" class="btn btn-sm btn-outline-light text-dark p-0 px-1" style="font-size: 0.6rem;">Copy Logs</button>
+                        <button id="clear-logs" class="btn btn-sm btn-outline-light text-dark p-0 px-1" style="font-size: 0.6rem;">Clear</button>
+                    </div>
                 </div>
               </div>
             </div>
@@ -315,9 +345,39 @@
           const running = j.running === true || j.running === "true";
           
           document.getElementById('running').textContent = running;
-          document.getElementById('current').textContent = j.current || '-';
-          document.getElementById('message').textContent = j.message;
           document.getElementById('qlen').textContent = j.queue_length;
+
+          const activeList = document.getElementById('active-list');
+          activeList.innerHTML = '';
+          const activeDownloads = j.active_downloads || [];
+          if (!activeDownloads.length) {
+            activeList.textContent = 'Idle';
+          } else {
+            activeDownloads.forEach(item => {
+              const box = document.createElement('div');
+              box.className = 'mb-2 small';
+              const title = document.createElement('div');
+              const strong = document.createElement('strong');
+              strong.textContent = item.title || 'Unknown';
+              title.appendChild(strong);
+              box.appendChild(title);
+
+              const meta = document.createElement('div');
+              meta.className = 'text-muted';
+              meta.textContent = `Artist: ${item.artist || 'Unknown'} // Type: ${(item.type || '').toUpperCase()}`;
+              box.appendChild(meta);
+
+              if (item.track) {
+                const trackRow = document.createElement('div');
+                let prefix = '';
+                if (item.index && item.total) prefix = `${item.index}/${item.total} - `;
+                trackRow.textContent = `Track: ${prefix}${item.track}`;
+                trackRow.style.color = '#3d405b';
+                box.appendChild(trackRow);
+              }
+              activeList.appendChild(box);
+            });
+          }
 
           // Animate vinyl icon if running
           const vinyl = document.getElementById('master-vinyl');
@@ -376,6 +436,29 @@
       document.getElementById('clear-logs').addEventListener('click', function(){ 
         document.getElementById('log-area').textContent = ''; 
         console.log('[YTMS] Logs cleared');
+      });
+
+      document.getElementById('copy-logs').addEventListener('click', async function(){
+        const btn = this;
+        const area = document.getElementById('log-area');
+        const text = area.textContent || '';
+        try {
+          await navigator.clipboard.writeText(text);
+          btn.textContent = 'Copied!';
+        } catch (e) {
+          const range = document.createRange();
+          range.selectNodeContents(area);
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+          try {
+            document.execCommand('copy');
+            btn.textContent = 'Copied!';
+          } catch (err) {
+            btn.textContent = 'Copy failed';
+          }
+        }
+        setTimeout(() => { btn.textContent = 'Copy Logs'; }, 1500);
       });
       
       // Handle Start Download button with AJAX to avoid page refresh

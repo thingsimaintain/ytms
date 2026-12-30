@@ -4,9 +4,13 @@ FROM python:3.11-slim
 # Set working directory
 WORKDIR /app
 
-# Install system dependencies for yt-dlp and ffmpeg
+# Install system dependencies for yt-dlp (ffmpeg + deno JS runtime for challenge solving)
 RUN apt-get update && apt-get install -y \
     ffmpeg \
+    curl \
+    ca-certificates \
+    unzip \
+    && curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy the entire project
